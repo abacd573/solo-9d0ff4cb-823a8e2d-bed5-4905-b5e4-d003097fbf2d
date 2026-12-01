@@ -1,0 +1,10 @@
+services:
+  histogram:
+    build: .
+    image: gateway-latency-histogram:local
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      HISTOGRAM_BUCKET_WIDTH_MS: "${HISTOGRAM_BUCKET_WIDTH_MS:-100}"
+      HISTOGRAM_MAX_CHAINS: "${HISTOGRAM_MAX_CHAINS:-100}"
+    restart: unless-stopped
