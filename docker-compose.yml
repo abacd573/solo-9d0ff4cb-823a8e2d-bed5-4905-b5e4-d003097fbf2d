@@ -7,4 +7,13 @@ services:
     environment:
       HISTOGRAM_BUCKET_WIDTH_MS: "${HISTOGRAM_BUCKET_WIDTH_MS:-100}"
       HISTOGRAM_MAX_CHAINS: "${HISTOGRAM_MAX_CHAINS:-100}"
+      HISTOGRAM_DATA_DIR: "${HISTOGRAM_DATA_DIR:-/data}"
+      HISTOGRAM_COMPACT_AFTER: "${HISTOGRAM_COMPACT_AFTER:-1000}"
+    volumes:
+      # State survives container replacement: rebuild with the same compose
+      # file and the recovered service continues from the confirmed counts.
+      - histogram-data:/data
     restart: unless-stopped
+
+volumes:
+  histogram-data:

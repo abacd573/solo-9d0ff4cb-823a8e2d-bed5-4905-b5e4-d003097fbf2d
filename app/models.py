@@ -117,3 +117,4 @@ class StatsOut(BaseModel):
     max_chains: int
     bucket_width_ms: float
     version: int
+    persistence_enabled: bool = False

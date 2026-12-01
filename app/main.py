@@ -1,9 +1,10 @@
 """FastAPI application: ingestion, histogram query, and demo-friendly docs."""
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
 from .config import Settings
 from .models import (
@@ -18,6 +19,7 @@ from .models import (
     RouteBucket,
     StatsOut,
 )
+from .persistence import PersistenceError
 from .store import HistogramStore, Snapshot
 
 # How many buckets to render between event-loop yields inside one response.
@@ -38,10 +40,24 @@ chain-bearing request.
   *latest* first report; buckets with no surviving chain return null.
 * One query may span several routes and always reflects a single instant.
 * Reports and evictions keep working while a query is in flight.
+* With ``HISTOGRAM_DATA_DIR`` set, every accepted report/chain is fsync-ed to
+  a write-ahead log before it is acknowledged, and the state is rebuilt from
+  the log on restart. A persistence failure answers 503 and changes nothing,
+  so the same payload can be retried.
 
-Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100) and
-``HISTOGRAM_MAX_CHAINS`` (default 100).
+Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100),
+``HISTOGRAM_MAX_CHAINS`` (default 100), ``HISTOGRAM_DATA_DIR`` (unset =
+memory-only) and ``HISTOGRAM_COMPACT_AFTER`` (default 1000).
 """
+
+PERSISTENCE_FAILURE = {
+    503: {
+        "description": (
+            "The mutation could not be persisted. Counts, the dedup index and "
+            "chain retention are unchanged; it is safe to retry the same payload."
+        )
+    }
+}
 
 
 def create_app(
@@ -56,6 +72,10 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.store = store or HistogramStore(resolved)
         app.state.settings = resolved
+        app.state.started_at = datetime.now(timezone.utc).isoformat()
+        # Rebuild counts, the dedup index and retained chains from the
+        # write-ahead log before the first request is served.
+        await app.state.store.recover()
         yield
 
     app = FastAPI(
@@ -86,13 +106,24 @@ def create_app(
         description=(
             "Counts the request in the bucket for (route, duration). A second "
             "report with the same trace_id is acknowledged with `duplicate=true` "
-            "and is not counted again."
+            "and is not counted again. With persistence enabled, a counted "
+            "report is durable on disk before this endpoint returns."
         ),
+        responses=PERSISTENCE_FAILURE,
     )
     async def add_report(payload: ReportIn, store: StoreDep) -> ReportAccepted:
-        result = await store.add_report(
-            payload.route, payload.duration_ms, payload.trace_id
-        )
+        try:
+            result = await store.add_report(
+                payload.route, payload.duration_ms, payload.trace_id
+            )
+        except PersistenceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "report could not be persisted; counts, dedup records and "
+                    "chain retention are unchanged — safe to retry"
+                ),
+            ) from exc
         bucket = None
         if result.bucket_key is not None:
             bucket = _bucket_label(result.bucket_key, store)
@@ -113,11 +144,23 @@ def create_app(
         description=(
             "Retains the chain among the most recent `max_chains` received. "
             "Chains are accepted before or after their report. Repeat "
-            "delivery of the same trace refreshes it without using a second slot."
+            "delivery of the same trace refreshes it without using a second slot. "
+            "With persistence enabled, the chain is durable on disk before "
+            "this endpoint returns."
         ),
+        responses=PERSISTENCE_FAILURE,
     )
     async def add_chain(payload: ChainIn, store: StoreDep) -> ChainAccepted:
-        result = await store.add_chain(payload.trace_id, payload.payload)
+        try:
+            result = await store.add_chain(payload.trace_id, payload.payload)
+        except PersistenceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "chain could not be persisted; counts, dedup records and "
+                    "chain retention are unchanged — safe to retry"
+                ),
+            ) from exc
         return ChainAccepted(
             trace_id=result.trace_id,
             refreshed=result.refreshed,
@@ -165,7 +208,7 @@ def create_app(
     # ------------------------------------------------------------------- ops
 
     @app.get("/healthz", tags=["ops"], summary="Liveness and counters")
-    async def healthz(store: StoreDep) -> dict[str, Any]:
+    async def healthz(request: Request, store: StoreDep) -> dict[str, Any]:
         stats = await store.stats()
         return {
             "status": "ok",
@@ -175,6 +218,11 @@ def create_app(
             "used_buckets": stats.used_buckets,
             "chains_retained": stats.chains_retained,
             "version": stats.version,
+            "persistence_enabled": store.persistence_enabled,
+            "data_dir": store.settings.data_dir,
+            # Changes on every process start, so a demo can prove the
+            # container was rebuilt while the state survived.
+            "started_at": request.app.state.started_at,
         }
 
     @app.get("/stats", response_model=StatsOut, tags=["ops"], summary="Store counters")
@@ -187,6 +235,7 @@ def create_app(
             max_chains=current.max_chains,
             bucket_width_ms=current.bucket_width_ms,
             version=current.version,
+            persistence_enabled=store.persistence_enabled,
         )
 
     return app
